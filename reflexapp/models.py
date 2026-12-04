@@ -3,6 +3,7 @@ from datetime import datetime
 from sqlalchemy import (
     CheckConstraint,
     ForeignKey,
+    Index,
     Text,
     UniqueConstraint,
     func,
@@ -13,6 +14,9 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 class Base(DeclarativeBase):
     pass
+
+
+UNCATEGORIZED = "Uncategorized"
 
 
 class Account(Base):
@@ -49,6 +53,7 @@ class Product(Base):
             name="product_valid_thresholds",
         ),
         CheckConstraint("is_active IN (0, 1)", name="product_valid_active_flag"),
+        Index("product_seed_key", "seed_key", unique=True),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -60,6 +65,10 @@ class Product(Base):
     low_stock_threshold: Mapped[int] = mapped_column(server_default="3")
     high_stock_threshold: Mapped[int] = mapped_column(server_default="10")
     is_active: Mapped[bool] = mapped_column(server_default=text("1"))
+    category: Mapped[str] = mapped_column(server_default=UNCATEGORIZED)
+    image_ref: Mapped[str] = mapped_column(server_default="")
+    seed_key: Mapped[str | None]
+    featured: Mapped[bool] = mapped_column(server_default=text("0"))
 
 
 class Order(Base):

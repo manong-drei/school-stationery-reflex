@@ -1,6 +1,6 @@
-# Inventory & Orders
+# Folio
 
-A local Reflex and SQLite storefront. Admins manage inventory and see incoming orders on their dashboard. Buyers shop with a separate cart and receive a receipt at checkout.
+A local Reflex and SQLite stationery store. Admins manage inventory and see incoming orders on their dashboard. Buyers browse four product categories, shop with a separate cart, and receive a receipt at checkout.
 
 ## Run locally on Windows
 
@@ -20,13 +20,14 @@ Open the loopback URL printed by Reflex. Select **Log in**, then choose **Buyer 
 
 | Role | Username | Demo password |
 | --- | --- | --- |
-| Admin | `admin` | `AdminDemo!2026` |
-| Buyer | `buyer1` | `BuyerOne!2026` |
-| Buyer | `buyer2` | `BuyerTwo!2026` |
+| Admin | `admin1` | `password123` |
+| Buyer | `user1` | `password123` |
 
 Use a regular window and a private window to see the Admin and Buyer views at the same time. Sessions and live notifications run in one local Reflex process. The demo sessions last eight hours or until logout or server restart.
 
-The seed command and app startup automatically add the description column to older databases. Use **Edit** to fill in descriptions for existing products. Set `$env:INVENTORY_DB = "$PWD\inventory-demo.db"` before seeding and starting Reflex to use a separate demo database. A fresh database contains eight notebooks at ₱25.50 and six pens at ₱12.00.
+App startup and the seed command migrate older databases. The seed command adds 20 photographed stationery products, including four featured items. It preserves edits, stock, and archive status when rerun. Existing products without photos display a placeholder. Set `$env:INVENTORY_DB = "$PWD\inventory-demo.db"` before seeding and starting Reflex to use a separate demo database.
+
+To add a product photo, choose a JPEG, PNG, or WebP up to 5 MB, click **Attach photo**, then save the product. Reflex stores validated photos in `uploaded_files/` by default. Keep this directory with the SQLite database when moving local demo data.
 
 New products default to **Out of stock** at zero units, **Low stock** from 1 to 9, **In stock** from 10 to 100, and **Overstock** above 100. Admins can adjust the low and high thresholds per product.
 
@@ -38,9 +39,9 @@ New products default to **Out of stock** at zero units, **Low stock** from 1 to 
 ```
 
 1. As a Buyer, visit `/inventory`. The app returns you to the catalog.
-2. As Admin, create a product with a description and edit its details. Archive it and check that its row stays on the dashboard with an **Archived** badge while its storefront card disappears.
-3. As a Buyer, add two notebooks and one pen. Use the quantity buttons and remove the pen. Check that the cart shows ₱51.00 for two notebooks.
-4. Keep the Admin dashboard open and check out in the Buyer window. The Buyer sees a ₱51.00 receipt and an empty cart. Notebook stock drops from eight to six and the order appears under **Incoming orders** on the open dashboard.
+2. As Admin, create a product with a category and a photo. Find it by SKU, edit it, and archive it. Its inventory row gets an **Archived** badge and its storefront card disappears. Click **Unarchive** to restore it.
+3. As a Buyer, add a Navy Gel Pen and increase the quantity to two. Check that the cart shows ₱130.00.
+4. Keep the Admin dashboard open and check out in the Buyer window. The Buyer sees a ₱130.00 receipt and an empty cart. In a fresh demo database, the Navy Gel Pen drops from five units to three, changes from **Overstock** to **Low stock**, and the order appears under **Incoming orders** on the open dashboard.
 
 ## Follow a checkout through the code
 

@@ -1,14 +1,17 @@
 import asyncio
 import tempfile
 import unittest
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO
 from pathlib import Path
 from threading import Barrier
 
+from PIL import Image
 from reflex import BaseStateToken
 from sqlalchemy import create_engine, event
 
-from reflexapp import store
+from reflexapp import seed, store
 from reflexapp.models import Account, Product
 from reflexapp.reflexapp import app
 from reflexapp.state import InventoryState
@@ -146,16 +149,95 @@ class StoreTests(unittest.TestCase):
         self.assertFalse(store.fulfill(order))
         self.assertEqual(self.stock(self.notebook), 7)
 
-    def test_migration_preserves_existing_stock_and_receipts(self):
+    def check_migration(self, version):
         order = store.place_order(self.first, "before-migration", {self.notebook: 2}, self.prices)
+        store.archive_product(self.notebook)
         with store.engine.begin() as connection:
-            connection.exec_driver_sql("ALTER TABLE products DROP COLUMN description")
-            connection.exec_driver_sql("PRAGMA user_version=1")
+            connection.exec_driver_sql("UPDATE products SET description = 'Existing description'")
+            connection.exec_driver_sql("DROP INDEX product_seed_key")
+            for column in ("category", "image_ref", "seed_key", "featured"):
+                connection.exec_driver_sql(f"ALTER TABLE products DROP COLUMN {column}")
+            if version == 1:
+                connection.exec_driver_sql("ALTER TABLE products DROP COLUMN description")
+            connection.exec_driver_sql(f"PRAGMA user_version={version}")
         store.initialize()
         store.initialize()
         notebook = store.cart_products([self.notebook])[self.notebook]
-        self.assertEqual((notebook["description"], notebook["stock"]), ("", 6))
+        self.assertEqual(notebook["description"], "" if version == 1 else "Existing description")
+        self.assertEqual((notebook["id"], notebook["stock"], notebook["active"]), (self.notebook, 6, False))
+        self.assertEqual((notebook["category"], notebook["image_ref"], notebook["featured"]),
+                         (store.UNCATEGORIZED, "", False))
         self.assertEqual(store.receipt(order, self.first)[0]["total"], "₱51.00")
+        self.assertEqual(store.receipt(order, self.first)[1][0]["sku"], "NB")
+
+    def test_migration_from_version_one(self):
+        self.check_migration(1)
+
+    def test_migration_from_version_two(self):
+        self.check_migration(2)
+
+    def test_seed_rerun_preserves_edits_and_resolves_existing_sku(self):
+        with store.write() as session:
+            session.get(Product, self.pen).sku = "FL-GEL-PEN"
+        seed.main()
+        rows = [product for product in store.products() if product["image_ref"]]
+        self.assertEqual(Counter(row["category"] for row in rows), dict.fromkeys(store.CATEGORIES, 5))
+        self.assertEqual(sum(row["featured"] for row in rows), 4)
+        assets = Path(__file__).resolve().parents[1] / "assets"
+        for row in rows:
+            with Image.open(assets / row["image_ref"]) as image:
+                self.assertEqual(image.format, "WEBP")
+                image.verify()
+
+        gel = next(row for row in rows if row["image_ref"] == "catalog/gel-pen.webp")
+        self.assertEqual(gel["sku"], "FL-GEL-PEN-2")
+        with store.write() as session:
+            product = session.get(Product, gel["id"])
+            product.sku, product.name, product.stock_quantity, product.is_active = "GEL-EDITED", "Edited Pen", 1, False
+        seed.main()
+        self.assertEqual(len(store.products(admin=True)), 22)
+        current = store.cart_products([gel["id"]])[gel["id"]]
+        self.assertEqual((current["sku"], current["name"], current["stock"], current["active"]),
+                         ("GEL-EDITED", "Edited Pen", 1, False))
+
+    def test_product_photo_validation_and_restore(self):
+        with self.assertRaisesRegex(store.StoreError, "JPEG, PNG, or WebP"):
+            store.prepare_photo(b"not a photo")
+        with self.assertRaisesRegex(store.StoreError, "up to 5 MB"):
+            store.prepare_photo(b"x" * (store.PHOTO_LIMIT + 1))
+        photo = BytesIO()
+        Image.new("RGB", (3, 3), "blue").save(photo, "PNG")
+        data = store.prepare_photo(photo.getvalue())
+        form = {"sku": "PHOTO", "name": "Photo Product", "description": "Blue", "price": "75",
+                "stock": "5", "low": "3", "high": "4", "category": store.CATEGORIES[1]}
+
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            with self.assertRaises(OSError):
+                store.save_product(0, form, photo=(folder / "missing", data))
+            self.assertFalse(any(row["sku"] == "PHOTO" for row in store.products(admin=True)))
+
+            def fail_commit(_connection):
+                raise OSError("Commit failed")
+
+            event.listen(store.engine, "commit", fail_commit, once=True)
+            with self.assertRaisesRegex(OSError, "Commit failed"):
+                store.save_product(0, form, photo=(folder, data))
+            self.assertEqual(list(folder.iterdir()), [])
+            self.assertFalse(any(row["sku"] == "PHOTO" for row in store.products(admin=True)))
+
+            store.save_product(0, form, photo=(folder, data))
+            row = next(row for row in store.products() if row["sku"] == "PHOTO")
+            path = folder / row["image_ref"].removeprefix("upload:")
+            self.assertEqual(path.read_bytes(), data)
+            self.assertEqual(row["badge"], "Overstock")
+            with self.assertRaisesRegex(store.StoreError, "already in use"):
+                store.save_product(0, form, photo=(folder, data))
+            self.assertEqual(list(folder.iterdir()), [path])
+            store.archive_product(row["id"])
+            self.assertNotIn(row["id"], [product["id"] for product in store.products()])
+            store.set_product_active(row["id"], True)
+            self.assertEqual(store.cart_products([row["id"]])[row["id"]], row)
 
     def test_retry_and_failed_cart_leave_stock_consistent(self):
         order = store.place_order(self.first, "retry", {self.notebook: 2}, self.prices)

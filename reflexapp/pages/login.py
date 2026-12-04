@@ -3,13 +3,13 @@
 import reflex as rx
 
 from ..state import InventoryState as S
-from .views import error_message, field
+from .views import error_message, field, wordmark
 
 
 def login_dialog(open_on_load: bool) -> rx.Component:
     return rx.dialog.root(
         rx.dialog.trigger(
-            rx.button("Log in", rx.icon("arrow_right", size=16), class_name="login-cta"),
+            rx.button("Log in", class_name="login-cta"),
         ),
         rx.dialog.content(
             rx.dialog.title(
@@ -37,7 +37,7 @@ def login_dialog(open_on_load: bool) -> rx.Component:
                         field("Password", "password", kind="password", autocomplete="current-password",
                               required=True),
                         rx.button("Log in", type="submit", class_name="login-choice"),
-                        rx.button(rx.icon("arrow_left", size=14), "Back to login options",
+                        rx.button("Back to login options",
                                   type="button", on_click=S.choose_login_role(""), variant="ghost"),
                         spacing="3", width="100%",
                     ),
@@ -54,37 +54,18 @@ def login_dialog(open_on_load: bool) -> rx.Component:
     )
 
 
-def inventory_art() -> rx.Component:
-    return rx.box(
-        rx.box(class_name="inventory-platform"),
-        rx.box(class_name="inventory-parcel parcel-large"),
-        rx.box(class_name="inventory-parcel parcel-small"),
-        rx.box(class_name="inventory-parcel parcel-top"),
-        rx.box(
-            rx.icon("clipboard_list", size=24),
-            rx.hstack(rx.icon("check", size=13), rx.box(), class_name="inventory-check"),
-            rx.hstack(rx.icon("check", size=13), rx.box(), class_name="inventory-check"),
-            class_name="inventory-checklist",
-        ),
-        class_name="inventory-art", aria_hidden=True,
-    )
-
-
 def login_screen(open_on_load: bool = False) -> rx.Component:
-    return rx.el.main(
-        rx.hstack(
-            rx.box(rx.icon("package", size=17), class_name="landing-mark"),
-            rx.text("Inventory & Orders", weight="bold"),
-            align="center", spacing="2",
-        ),
-        rx.box(
-            rx.box(
-                rx.heading("Product inventory", as_="h1", class_name="landing-title"),
-                rx.text("Browse products, place orders, and manage stock in one place.",
-                        class_name="landing-description"),
+    return rx.el.div(
+        rx.el.header(rx.el.div(wordmark("/"), class_name="page-width landing-nav"), class_name="app-header"),
+        rx.el.main(
+            rx.el.div(
+                rx.el.h1("Tools for a better workday", class_name="landing-title"),
+                rx.el.p("Find dependable pens, paper, and desk essentials for everything from your first meeting "
+                        "to the last task of the day.", class_name="landing-description"),
                 login_dialog(open_on_load),
+                class_name="landing-copy",
             ),
-            inventory_art(),
+            rx.el.img(src="/folio/landing.webp", alt="", class_name="landing-photo", fetch_priority="high"),
             class_name="landing-hero",
         ),
         class_name="landing-page",

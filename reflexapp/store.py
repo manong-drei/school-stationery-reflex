@@ -5,18 +5,25 @@ import hmac
 import os
 import secrets
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
+from io import BytesIO
 from pathlib import Path
 from typing import TypedDict
+from uuid import uuid4
 
+from PIL import Image, ImageOps
 from sqlalchemy import URL, create_engine, event, select, update
 from sqlalchemy.orm import Session
 
-from .models import Account, Base, Order, OrderLine, Product
+from .models import Account, Base, Order, OrderLine, Product, UNCATEGORIZED
 
 
 DATABASE = Path(os.getenv("INVENTORY_DB", Path(__file__).resolve().parents[1] / "inventory.db"))
 engine = create_engine(URL.create("sqlite", database=str(DATABASE)))
+CATEGORIES = ("Writing Instruments", "Notebooks & Paper", "Filing & Organization", "Desk Accessories")
+PHOTO_TYPES = {"image/jpeg": [".jpg", ".jpeg"], "image/png": [".png"], "image/webp": [".webp"]}
+PHOTO_LIMIT = 5 * 1024 * 1024
+PHOTO_ERROR = "Choose one JPEG, PNG, or WebP photo up to 5 MB."
 
 
 @event.listens_for(engine, "connect")
@@ -37,6 +44,9 @@ class ProductRow(TypedDict):
     sku: str
     name: str
     description: str
+    category: str
+    image_ref: str
+    featured: bool
     cents: int
     price: str
     stock: int
@@ -83,12 +93,18 @@ def initialize() -> None:
         version = connection.exec_driver_sql("PRAGMA user_version").scalar_one()
         if version == 0:
             Base.metadata.create_all(connection)
-        elif version == 1:
-            connection.exec_driver_sql("ALTER TABLE products ADD COLUMN description TEXT NOT NULL DEFAULT ''")
-        elif version != 2:
+        elif version not in (1, 2, 3):
             raise RuntimeError(f"Unsupported inventory database schema version: {version}")
-        if version < 2:
-            connection.exec_driver_sql("PRAGMA user_version=2")
+        if version == 1:
+            connection.exec_driver_sql("ALTER TABLE products ADD COLUMN description TEXT NOT NULL DEFAULT ''")
+        if version in (1, 2):
+            connection.exec_driver_sql(f"ALTER TABLE products ADD COLUMN category TEXT NOT NULL DEFAULT '{UNCATEGORIZED}'")
+            connection.exec_driver_sql("ALTER TABLE products ADD COLUMN image_ref TEXT NOT NULL DEFAULT ''")
+            connection.exec_driver_sql("ALTER TABLE products ADD COLUMN seed_key TEXT")
+            connection.exec_driver_sql("ALTER TABLE products ADD COLUMN featured INTEGER NOT NULL DEFAULT 0")
+            connection.exec_driver_sql("CREATE UNIQUE INDEX product_seed_key ON products (seed_key)")
+        if version < 3:
+            connection.exec_driver_sql("PRAGMA user_version=3")
 
 
 @contextmanager
@@ -125,7 +141,8 @@ def authenticate(username: str, password: str) -> tuple[int, str, str] | None:
 def product_row(product: Product) -> ProductRow:
     return {
         "id": product.id, "sku": product.sku, "name": product.name,
-        "description": product.description,
+        "description": product.description, "category": product.category,
+        "image_ref": product.image_ref, "featured": product.featured,
         "cents": product.unit_price_centavos, "price": money(product.unit_price_centavos),
         "stock": product.stock_quantity, "low": product.low_stock_threshold,
         "high": product.high_stock_threshold, "active": product.is_active,
@@ -151,7 +168,26 @@ def whole_number(value: str, label: str, minimum: int = 0) -> int:
     return number
 
 
-def save_product(product_id: int, form: dict[str, str], original: ProductRow | None = None) -> None:
+def prepare_photo(data: bytes) -> bytes:
+    if not 0 < len(data) <= PHOTO_LIMIT:
+        raise StoreError(PHOTO_ERROR)
+    try:
+        with Image.open(BytesIO(data), formats=("JPEG", "PNG", "WEBP")) as image:
+            if image.width * image.height > 24_000_000 or getattr(image, "is_animated", False):
+                raise StoreError("Choose a still photo with at most 24 megapixels.")
+            image = ImageOps.exif_transpose(image).convert("RGBA")
+            image.thumbnail((1200, 1200))
+            output = BytesIO()
+            image.save(output, "WEBP", quality=85)
+            return output.getvalue()
+    except StoreError:
+        raise
+    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError) as exc:
+        raise StoreError(PHOTO_ERROR) from exc
+
+
+def save_product(product_id: int, form: dict[str, str], original: ProductRow | None = None,
+                 *, photo: tuple[Path, bytes] | None = None) -> None:
     sku = form.get("sku", "").strip().upper()
     name = form.get("name", "").strip()
     if not sku or len(sku) > 40 or not name or len(name) > 120:
@@ -169,27 +205,51 @@ def save_product(product_id: int, form: dict[str, str], original: ProductRow | N
     high = whole_number(form.get("high", ""), "high threshold")
     if high <= low:
         raise StoreError("The high threshold must be greater than the low threshold.")
+    category = form.get("category")
+    if category is not None and category not in (*CATEGORIES, UNCATEGORIZED):
+        raise StoreError("Choose a product category.")
+    saved_photo = None
+    try:
+        with write() as session:
+            if session.scalar(select(Product.id).where(Product.sku == sku, Product.id != product_id)):
+                raise StoreError("That SKU is already in use.")
+            product = session.get(Product, product_id) if product_id else Product()
+            if product is None:
+                raise StoreError("This product no longer exists.")
+            if original is not None and product_row(product) != original:
+                raise StoreError("This product changed while you were editing. Reopen it to see the latest values.")
+            product.sku, product.name, product.unit_price_centavos = sku, name, cents
+            product.description = description
+            product.stock_quantity = stock
+            product.low_stock_threshold, product.high_stock_threshold = low, high
+            if category is not None:
+                product.category = category
+            if photo is not None and not product_id:
+                directory, data = photo
+                path = directory / f"{uuid4().hex}.webp"
+                with path.open("xb") as stream:
+                    saved_photo = path
+                    stream.write(data)
+                product.image_ref = f"upload:{path.name}"
+            session.add(product)
+    except BaseException:
+        if saved_photo is not None:
+            with suppress(OSError):
+                saved_photo.unlink()
+        raise
+
+
+def set_product_active(product_id: int, active: bool) -> None:
     with write() as session:
-        if session.scalar(select(Product.id).where(Product.sku == sku, Product.id != product_id)):
-            raise StoreError("That SKU is already in use.")
-        product = session.get(Product, product_id) if product_id else Product()
-        if product is None:
-            raise StoreError("This product no longer exists.")
-        if original is not None and product_row(product) != original:
-            raise StoreError("This product changed while you were editing. Reopen it to see the latest values.")
-        product.sku, product.name, product.unit_price_centavos = sku, name, cents
-        product.description = description
-        product.stock_quantity = stock
-        product.low_stock_threshold, product.high_stock_threshold = low, high
-        session.add(product)
+        product = session.get(Product, product_id)
+        if product is None or product.is_active == active:
+            action = "restore" if active else "archive"
+            raise StoreError(f"This product is no longer available to {action}.")
+        product.is_active = active
 
 
 def archive_product(product_id: int) -> None:
-    with write() as session:
-        product = session.get(Product, product_id)
-        if product is None or not product.is_active:
-            raise StoreError("This product is no longer available to archive.")
-        product.is_active = False
+    set_product_active(product_id, False)
 
 
 def cart_products(ids: list[int]) -> dict[int, ProductRow]:

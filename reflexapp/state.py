@@ -16,6 +16,7 @@ LANDING = {"admin": "/inventory", "user": "/catalog", "": "/login"}
 LIVE_VIEWS = {"inventory", "orders", "catalog", "receipt"}
 SESSION_SECONDS = 8 * 60 * 60
 DATABASE_ERROR = "The database is busy or unavailable. Try again."
+PRODUCT_UPLOAD = "product-photo"
 # The process-wide signal wakes every connected session after a SQLite commit.
 change_signal = asyncio.Event()
 
@@ -50,6 +51,7 @@ class InventoryState(rx.State):
     _last_order: int = 0
     _editing_id: int = 0
     _original_product: store.ProductRow | None = None
+    _photo: bytes = b""
     _remove_id: int = 0
     _receipt_id: int = 0
     _visit: int = 0
@@ -63,6 +65,8 @@ class InventoryState(rx.State):
     error: str = ""
     error_item: int = 0
     product_rows: list[store.ProductRow] = []
+    search: str = ""
+    category: str = ""
     order_rows: list[store.OrderRow] = []
     receipt_rows: list[store.OrderRow] = []
     receipt_lines: list[store.LineRow] = []
@@ -70,12 +74,55 @@ class InventoryState(rx.State):
     editor_title: str = ""
     editor_key: int = 0
     editor_values: dict[str, str] = {}
+    adding_product: bool = False
+    photo_ready: bool = False
+    photo_error: str = ""
     remove_name: str = ""
     cart_lines: list[CartLine] = []
     cart_total: str = store.money(0)
     checkout_key: str = ""
     checkout_ready: bool = False
     checking_out: bool = False
+
+    @rx.var
+    def matching_products(self) -> list[store.ProductRow]:
+        query = self.search.strip().casefold()
+        if self.view == "inventory":
+            return [row for row in self.product_rows
+                    if query in row["name"].casefold() or query in row["sku"].casefold()]
+        return [row for row in self.product_rows if row["active"]
+                and query in row["name"].casefold()
+                and (not self.category or self.category == row["category"])]
+
+    @rx.var
+    def featured_products(self) -> list[store.ProductRow]:
+        return [row for row in self.matching_products if row["featured"]]
+
+    @rx.var
+    def cart_count(self) -> int:
+        return sum(self._cart.values())
+
+    @rx.event
+    def search_products(self, value: str):
+        if self._identity():
+            self.search = value[:120]
+
+    @rx.event
+    def submit_search(self, form: dict[str, str]):
+        if self._identity():
+            self.search_products(form.get("search", ""))
+            if self.view not in ("inventory", "catalog"):
+                return self._home()
+
+    @rx.event
+    def choose_category(self, category: str):
+        if self._allowed("user", "catalog") and category in ("", *store.CATEGORIES):
+            self.category = category
+
+    def _clear_photo(self):
+        self._photo = b""
+        self.photo_ready = False
+        self.photo_error = ""
 
     def _reset_view(self) -> None:
         self._visit += 1
@@ -91,6 +138,8 @@ class InventoryState(rx.State):
         self.receipt_lines = []
         self.editor_open = False
         self.editor_values = {}
+        self.adding_product = False
+        self._clear_photo()
         self._editing_id = 0
         self._original_product = None
         self.remove_name = ""
@@ -107,6 +156,8 @@ class InventoryState(rx.State):
         self._role = ""
         self._expires_at = 0
         self.username = ""
+        self.search = ""
+        self.category = ""
         self._cart = {}
         self._prices = {}
         self._names = {}
@@ -277,6 +328,7 @@ class InventoryState(rx.State):
             pesos, cents = divmod(product["cents"], 100)
             self.editor_values = {
                 "sku": product["sku"], "name": product["name"], "description": product["description"],
+                "category": product["category"],
                 "price": f"{pesos}.{cents:02d}",
                 "stock": str(product["stock"]), "low": str(product["low"]), "high": str(product["high"]),
             }
@@ -284,13 +336,16 @@ class InventoryState(rx.State):
         else:
             self.editor_values = {
                 "sku": "", "name": "", "description": "", "price": "", "stock": "0", "low": "9", "high": "100",
+                "category": store.CATEGORIES[0],
             }
             self._original_product = None
         self._editing_id = product_id
+        self.adding_product = not product_id
+        self._clear_photo()
         self.editor_title = "Edit product" if product_id else "Add product"
         self.editor_key += 1
         self.editor_open = True
-        return None
+        return rx.clear_selected_files(PRODUCT_UPLOAD)
 
     @rx.event
     def cancel_edit(self):
@@ -298,24 +353,61 @@ class InventoryState(rx.State):
             return self._home()
         self.editor_open = False
         self.error = ""
-        return None
+        self._clear_photo()
+        return rx.clear_selected_files(PRODUCT_UPLOAD)
+
+    @rx.event
+    async def upload_photo(self, files: list[rx.UploadFile]):
+        if not self._allowed("admin", "inventory"):
+            return self._home()
+        if not self.editor_open or self._editing_id:
+            return None
+        self._clear_photo()
+        try:
+            if len(files) != 1 or files[0].content_type not in store.PHOTO_TYPES:
+                raise store.StoreError(store.PHOTO_ERROR)
+            data = await files[0].read(store.PHOTO_LIMIT + 1)
+            self._photo = await asyncio.to_thread(store.prepare_photo, data)
+        except (OSError, store.StoreError) as exc:
+            self.photo_error = str(exc) if isinstance(exc, store.StoreError) else "The photo could not be read."
+        else:
+            self.photo_ready = True
+        return rx.clear_selected_files(PRODUCT_UPLOAD)
+
+    @rx.event
+    def reject_photo(self):
+        if self._allowed("admin", "inventory") and self.editor_open and not self._editing_id:
+            self._clear_photo()
+            self.photo_error = store.PHOTO_ERROR
+            return rx.clear_selected_files(PRODUCT_UPLOAD)
+
+    @rx.event
+    def remove_photo(self):
+        if self._allowed("admin", "inventory") and self.editor_open and not self._editing_id:
+            self._clear_photo()
+            return rx.clear_selected_files(PRODUCT_UPLOAD)
 
     @rx.event
     def save_product(self, key: int, form: dict[str, str]):
         if not self._allowed("admin", "inventory"):
             return self._home()
-        if not self.editor_open or key != self.editor_key:
+        if not self.editor_open or key != self.editor_key or self.photo_error:
             return None
         try:
-            store.save_product(self._editing_id, form, self._original_product)
+            photo = (rx.get_upload_dir(), self._photo) if self._photo else None
+            store.save_product(self._editing_id, form, self._original_product, photo=photo)
         except store.StoreError as exc:
             self.error = str(exc)
             return None
         except SQLAlchemyError:
             self.error = DATABASE_ERROR
             return None
+        except OSError:
+            self.error = "The photo could not be saved. Try again or remove the photo."
+            return None
         self.error = ""
         self.editor_open = False
+        self._clear_photo()
         notify_change()
         return rx.toast.success("Product updated." if self._editing_id else "Product added.")
 
@@ -335,6 +427,7 @@ class InventoryState(rx.State):
             self.error = "This product is no longer available to archive."
             return None
         self.editor_open = False
+        self._clear_photo()
         self._remove_id = product_id
         self.remove_name = product["name"]
         return None
@@ -368,6 +461,22 @@ class InventoryState(rx.State):
         self.error = ""
         notify_change()
         return rx.toast.success("Product archived.")
+
+    @rx.event
+    def restore_product(self, product_id: int):
+        if not self._allowed("admin", "inventory"):
+            return self._home()
+        try:
+            store.set_product_active(product_id, True)
+        except store.StoreError as exc:
+            self.error = str(exc)
+            return None
+        except SQLAlchemyError:
+            self.error = DATABASE_ERROR
+            return None
+        self.error = ""
+        notify_change()
+        return rx.toast.success("Product restored.")
 
     def _refresh_cart(self, *, accept_prices: bool,
                       products: dict[int, store.ProductRow] | None = None) -> None:

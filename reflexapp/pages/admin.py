@@ -2,18 +2,23 @@
 
 import reflex as rx
 
-from ..state import InventoryState as S
-from .views import badge, field, grid, shell, table
+from ..store import CATEGORIES, PHOTO_LIMIT, PHOTO_TYPES, UNCATEGORIZED
+from ..state import PRODUCT_UPLOAD, InventoryState as S
+from .views import badge, field, grid, product_photo, shell, table
 
 
 def product_table_row(product) -> rx.Component:
     return rx.table.row(
         rx.table.row_header_cell(
-            product["name"],
-            rx.text(product["sku"], size="1"),
-            rx.text(product["description"], size="2", weight="regular",
-                    max_width="26rem", overflow_wrap="anywhere"),
+            rx.hstack(
+                product_photo(product, "inventory-photo"),
+                rx.vstack(rx.text(product["name"]), rx.text(product["sku"], size="2", weight="regular"),
+                          rx.text(product["description"], size="2", weight="regular", overflow_wrap="anywhere"),
+                          spacing="1", min_width="10rem"),
+                align="start", spacing="3",
+            ),
         ),
+        rx.table.cell(product["category"]),
         rx.table.cell(product["price"]),
         rx.table.cell(product["stock"]),
         rx.table.cell(
@@ -26,10 +31,35 @@ def product_table_row(product) -> rx.Component:
                           aria_label="Edit " + product["name"]),
                 rx.cond(product["active"],
                         rx.button("Archive", on_click=S.ask_remove(product["id"]), variant="ghost",
-                                  aria_label="Archive " + product["name"])),
+                                  aria_label="Archive " + product["name"]),
+                        rx.button("Unarchive", on_click=S.restore_product(product["id"]), variant="outline",
+                                  aria_label="Unarchive " + product["name"])),
                 spacing="3",
             ),
         ),
+    )
+
+
+def photo_field():
+    selected = rx.selected_files(PRODUCT_UPLOAD)
+    return rx.vstack(
+        rx.text("Product photo (optional)", weight="bold", size="2"),
+        rx.upload.root(
+            rx.hstack(rx.icon("image_plus", size=19), rx.text("Choose a photo or drop it here"), align="center"),
+            rx.text("JPEG, PNG, or WebP · up to 5 MB", size="2"),
+            id=PRODUCT_UPLOAD, max_files=1, multiple=False, accept=PHOTO_TYPES, max_size=PHOTO_LIMIT,
+            on_drop_rejected=S.reject_photo, class_name="photo-drop", aria_label="Choose a product photo",
+        ),
+        rx.cond(selected.length() > 0,
+                rx.hstack(rx.text(selected[0], overflow_wrap="anywhere"),
+                          rx.button("Attach photo", type="button", variant="outline",
+                                    on_click=S.upload_photo(rx.upload_files(PRODUCT_UPLOAD))),
+                          wrap="wrap")),
+        rx.cond(S.photo_ready, rx.text("Photo attached.", role="status")),
+        rx.cond(S.photo_error != "", rx.text(S.photo_error, role="alert")),
+        rx.cond(S.photo_ready | (S.photo_error != "") | (selected.length() > 0),
+                rx.button("Remove photo", type="button", on_click=S.remove_photo, variant="ghost")),
+        width="100%", spacing="2",
     )
 
 
@@ -45,14 +75,25 @@ def product_editor() -> rx.Component:
                          field("Price (₱)", "price", default=S.editor_values["price"]),
                          field("Units on hand", "stock", default=S.editor_values["stock"]),
                          field("Low threshold", "low", default=S.editor_values["low"]),
-                         field("High threshold", "high", default=S.editor_values["high"])),
+                         field("High threshold", "high", default=S.editor_values["high"]),
+                         rx.vstack(
+                             rx.el.label("Category", html_for="category", font_size="0.875rem", font_weight="600"),
+                             rx.el.select(*(rx.el.option(category, value=category)
+                                            for category in (*CATEGORIES, UNCATEGORIZED)),
+                                          id="category", name="category", default_value=S.editor_values["category"],
+                                          class_name="category-select", required=True),
+                             spacing="1", width="100%",
+                         )),
                     rx.vstack(
                         rx.el.label("Description", html_for="description", font_size="0.875rem", font_weight="600"),
                         rx.text_area(id="description", name="description", default_value=S.editor_values["description"],
                                      required=True, max_length=300, rows="3", width="100%"),
                         spacing="1", width="100%",
                     ),
-                    rx.hstack(rx.button("Save product", type="submit"),
+                    rx.cond(S.adding_product, photo_field()),
+                    rx.hstack(rx.button("Save product", type="submit",
+                                       disabled=S.adding_product & ((S.photo_error != "") |
+                                           (rx.selected_files(PRODUCT_UPLOAD).length() > 0))),
                               rx.button("Cancel", type="button", on_click=S.cancel_edit, variant="soft")),
                     spacing="4",
                 ),
@@ -77,10 +118,11 @@ def inventory() -> rx.Component:
                 width="100%",
             ),
         ),
-        rx.cond(S.product_rows.length() > 0,
-                table(["Product", "Price", "Units", "Stock status", "Low / high", "Actions"],
-                      rx.foreach(S.product_rows, product_table_row)),
-                rx.text("No products yet. Add a product to get started.", size="3")),
+        rx.cond(S.matching_products.length() > 0,
+                table(["Product", "Category", "Price", "Units", "Stock status", "Low / high", "Actions"],
+                      rx.foreach(S.matching_products, product_table_row)),
+                rx.text(rx.cond(S.search.strip() != "", "No products match your search.",
+                                "No products yet. Add a product to get started."), role="status")),
         rx.vstack(
             rx.heading("Incoming orders", as_="h2", size="5"),
             order_log(),

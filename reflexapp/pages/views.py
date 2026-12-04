@@ -23,48 +23,68 @@ def error_message():
     )
 
 
-def navigation_link(label, href, current):
-    return rx.link(label, href=href, aria_current=rx.cond(current, "page", "false"),
-                   weight=rx.cond(current, "bold", "regular"),
-                   underline=rx.cond(current, "always", "hover"))
+def wordmark(href):
+    return rx.link("Folio", href=href, class_name="wordmark")
 
 
-def shell(view, title, *children, action=None):
+def navbar():
+    search_label = rx.cond(S.admin_view, "Search inventory by name or SKU", "Search products")
+    return rx.el.header(
+        rx.el.nav(
+            wordmark(rx.cond(S.admin_view, "/inventory", "/catalog")),
+            rx.form(
+                rx.el.button(rx.icon("search", size=17), type="submit", aria_label=search_label),
+                rx.el.input(name="search", type="search", value=S.search, on_change=S.search_products,
+                            placeholder=search_label, aria_label=search_label, max_length=120),
+                on_submit=S.submit_search, class_name="nav-search", role="search",
+            ),
+            rx.hstack(
+                rx.cond(
+                    S.admin_view,
+                    rx.link("Orders", href="/orders", aria_current=rx.cond(S.view == "orders", "page", "false")),
+                    rx.link(rx.icon("shopping_cart", size=20),
+                            rx.cond(S.cart_count > 0, rx.text(S.cart_count, class_name="cart-count")),
+                            href="/cart", class_name="cart-link", aria_label="View cart",
+                            aria_current=rx.cond(S.view == "cart", "page", "false")),
+                ),
+                rx.button("Log out", on_click=S.sign_out, variant="outline", size="2"),
+                align="center", spacing="4", class_name="nav-actions",
+            ),
+            class_name="app-nav page-width", aria_label="Main navigation",
+        ),
+        class_name="app-header",
+    )
+
+
+def product_photo(product, class_name):
+    reference = product["image_ref"]
+    return rx.cond(
+        reference == "",
+        rx.box(rx.icon("image", size=23), class_name=f"photo-placeholder {class_name}",
+               role="img", aria_label="No photo"),
+        rx.el.img(
+            src=rx.cond(reference.startswith("upload:"), rx.get_upload_url(reference.split(":")[1]), "/" + reference),
+            alt=product["name"], loading="lazy", class_name=class_name,
+        ),
+    )
+
+
+def shell(view, title, *children, action=None, hide_title=False):
     return rx.cond(
         S.view == view,
         rx.box(
-            rx.el.header(
-                rx.flex(
-                    rx.link("Inventory & Orders", href="/", weight="bold", size="2"),
-                    rx.spacer(),
-                    rx.cond(
-                        S.admin_view,
-                        rx.hstack(navigation_link("Inventory", "/inventory", S.view == "inventory"),
-                                  navigation_link("Orders", "/orders", S.view == "orders"), spacing="4"),
-                        rx.hstack(navigation_link("Catalog", "/catalog", S.view == "catalog"),
-                                  navigation_link("Cart", "/cart", S.view == "cart"), spacing="4"),
-                    ),
-                    rx.hstack(
-                        rx.text(S.username, size="2"),
-                        rx.button("Log out", on_click=S.sign_out, variant="soft"),
-                        align="center", spacing="3",
-                    ),
-                    wrap="wrap", align="center", gap="1rem", max_width="1120px", margin="auto",
-                    padding="0.75rem 1.25rem",
-                ),
-                class_name="app-header",
-            ),
+            navbar(),
             rx.el.main(
-                rx.flex(rx.heading(title, as_="h1", size="7"), action,
+                rx.heading(title, as_="h1", class_name="visually-hidden") if hide_title else
+                rx.flex(rx.heading(title, as_="h1", class_name="page-title"), action,
                         justify="between", align="center", wrap="wrap", gap="0.75rem", width="100%"),
                 error_message(),
                 rx.cond(
                     S.loading,
                     rx.hstack(rx.spinner(), rx.text("Loading…"), role="status"),
-                    rx.vstack(*children, width="100%", spacing="4"),
+                    rx.vstack(*children, width="100%", spacing="5"),
                 ),
-                display="flex", flex_direction="column", gap="1.25rem",
-                max_width="1120px", margin="auto", padding="2rem 1.25rem",
+                class_name="page-width app-main",
             ),
             min_height="100vh",
         ),
@@ -76,7 +96,7 @@ def shell(view, title, *children, action=None):
 def badge(label):
     return rx.badge(
         label, size="1", variant="soft",
-        class_name=rx.match(label, ("Low stock", "low-stock"), ("In stock", "in-stock"), ""),
+        class_name=rx.match(label, ("Low stock", "stock-attention"), ("Out of stock", "stock-attention"), ""),
     )
 
 

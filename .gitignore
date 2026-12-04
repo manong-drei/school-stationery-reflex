@@ -3,6 +3,7 @@
 .web
 .states
 assets/external/
+uploaded_files/
 # Python-generated files
 __pycache__/
 *.py[oc]
